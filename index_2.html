@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Worn Black Wallpaper — Red Backlight</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    background-image:
+      radial-gradient(transparent 0 1px, rgba(0,0,0,0.85) 2px),
+      linear-gradient(0deg, rgba(255,255,255,0.03), rgba(0,0,0,0.02));
+    background-size: 3px 3px, 100% 100%;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .ui {
+    position: fixed; left: 10px; bottom: 10px; color: #888; font: 12px system-ui,sans-serif;
+    background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 8px; padding: 8px 10px; user-select: none;
+  }
+  .ui code { color: #aaa }
+</style>
+</head>
+<body>
+<canvas id="wall"></canvas>
+<div class="ui">
+  <div><strong>Worn wallpaper • red backlight</strong></div>
+  <div>Press <code>[</code>/<code>]</code> holes • <code>-</code>/<code>=</code> glow • <code>F</code> freeze</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('wall');
+  const ctx = canvas.getContext('2d');
+
+  // ---------- Tunables ----------
+  let HOLES = 38;               // fewer tears = more sparse
+  let SEGMENTS = [2, 5];
+  let HOLE_LEN = [60, 260];
+  let HOLE_WIDTH = [1.0, 2.2];
+  let JAGGED = 0.5;
+
+  // heavier glow
+  let RED_HALO = 58;
+  let RED_BLUR = 44;
+  let MID_HALO = 24;
+  let MID_BLUR = 18;
+
+  let FLICKER_MIN = 0.70;
+  let FLICKER_MAX = 1.00;
+  let FLICKER_SPEED = [0.12, 0.38];
+
+  // ---------- State ----------
+  let DPR = Math.max(1, window.devicePixelRatio || 1);
+  let W = 0, H = 0;
+  let holes = [];
+  let frozen = false;
+
+  function rand(a,b){ return a + Math.random()*(b-a); }
+
+  function resize() {
+    DPR = Math.max(1, window.devicePixelRatio || 1);
+    W = Math.floor(innerWidth  * DPR);
+    H = Math.floor(innerHeight * DPR);
+    canvas.width = W;
+    canvas.height = H;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    seedHoles();
+    draw(0);
+  }
+
+  function seedHoles() {
+    holes = [];
+    const centers = [];
+    const MIN_DIST = 120;
+    const triesPerHole = 30;
+
+    for (let i = 0; i < HOLES; i++) {
+      let center = null;
+      for (let t = 0; t < triesPerHole; t++) {
+        const c = { x: rand(40, innerWidth - 40), y: rand(40, innerHeight - 40) };
+        let ok = true;
+        for (const p of centers) {
+          const dx = c.x - p.x, dy = c.y - p.y;
+          if (dx*dx + dy*dy < MIN_DIST*MIN_DIST) { ok = false; break; }
+        }
+        if (ok) { center = c; break; }
+      }
+      if (!center) continue;
+      centers.push(center);
+
+      const len = rand(...HOLE_LEN);
+      const segs = Math.floor(rand(SEGMENTS[0], SEGMENTS[1] + 1));
+      const angle = rand(0, Math.PI * 2);
+      const dir = { x: Math.cos(angle), y: Math.sin(angle) };
+
+      const pts = [];
+      let x = center.x - dir.x * len/2;
+      let y = center.y - dir.y * len/2;
+      for (let s = 0; s < segs; s++) {
+        const step = len / segs;
+        x += dir.x * step + (rand(-1,1) * step * 0.5 * JAGGED);
+        y += dir.y * step + (rand(-1,1) * step * 0.5 * JAGGED);
+        pts.push({ x, y });
+      }
+
+      holes.push({
+        pts,
+        coreWidth: rand(...HOLE_WIDTH),
+        flickerFreq: rand(...FLICKER_SPEED) * 2 * Math.PI,
+        flickerPhase: rand(0, Math.PI * 2),
+        baseIntensity: rand(FLICKER_MIN, FLICKER_MAX)
+      });
+    }
+  }
+
+  function strokePolyline(points, lineWidth) {
+    ctx.beginPath();
+    if (!points.length) return;
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+
+  function drawHoles(time) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (const h of holes) {
+      const flicker = (Math.sin(h.flickerPhase + h.flickerFreq * time) * 0.5 + 0.5);
+      const intensity = h.baseIntensity * (0.75 + 0.25 * flicker);
+
+      // OUTER HALO
+      ctx.globalCompositeOperation = 'screen';
+      ctx.shadowColor = `rgba(255, 24, 24, ${0.18 * intensity})`;
+      ctx.shadowBlur  = RED_BLUR;
+      ctx.strokeStyle = `rgba(255, 24, 24, ${0.14 * intensity})`;
+      strokePolyline(h.pts, RED_HALO);
+
+      // MID HALO
+      ctx.shadowColor = `rgba(255, 64, 64, ${0.32 * intensity})`;
+      ctx.shadowBlur  = MID_BLUR;
+      ctx.strokeStyle = `rgba(255, 64, 64, ${0.28 * intensity})`;
+      strokePolyline(h.pts, MID_HALO);
+
+      // CORE
+      ctx.shadowBlur  = 10;
+      ctx.strokeStyle = `rgba(255,255,255, ${0.95 * intensity})`;
+      strokePolyline(h.pts, h.coreWidth);
+
+      ctx.shadowBlur  = 6;
+      ctx.strokeStyle = `rgba(255, 50, 50, ${0.45 * intensity})`;
+      strokePolyline(h.pts, h.coreWidth * 1.35);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  let lastTS = 0;
+  function draw(ts) {
+    if (!frozen) {
+      const t = ts / 1000;
+      ctx.setTransform(1,0,0,1,0,0);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, innerWidth, innerHeight);
+      ctx.setTransform(DPR,0,0,DPR,0,0);
+      drawHoles(t);
+    }
+    lastTS = ts;
+    requestAnimationFrame(draw);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === '[') { HOLES = Math.max(10, HOLES - 5); seedHoles(); }
+    if (e.key === ']') { HOLES = Math.min(200, HOLES + 5); seedHoles(); }
+    if (e.key === '-') { RED_HALO=Math.max(10,RED_HALO-2);MID_HALO=Math.max(6,MID_HALO-2);RED_BLUR=Math.max(8,RED_BLUR-2); }
+    if (e.key === '=') { RED_HALO=Math.min(100,RED_HALO+2);MID_HALO=Math.min(50,MID_HALO+2);RED_BLUR=Math.min(60,RED_BLUR+2); }
+    if (e.key.toLowerCase()==='f') frozen = !frozen;
+  });
+
+  window.addEventListener('resize', resize);
+  resize();
+})();
+</script>
+</body>
+</html>
+

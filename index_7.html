@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vertical Strings • Steady-State Rain + Glowing Block + Optimized Sparks</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+
+  /* Glowing, wider center block */
+  #block{
+    position:fixed;left:50%;top:50%;
+    width:30vmin;height:20vmin;
+    transform:translate(-50%,-50%);
+    background:rgba(10,0,0,0.25);
+    border:2px solid rgba(255,70,70,0.85);
+    border-radius:6px;
+    box-shadow:
+      0 0 12px rgba(255,70,70,0.85),
+      0 0 24px rgba(255,40,40,0.75),
+      0 0 48px rgba(255,10,10,0.55),
+      inset 0 0 25px rgba(255,0,0,0.35);
+    pointer-events:none;
+    animation: glowPulse 3s ease-in-out infinite;
+  }
+  @keyframes glowPulse{
+    0%,100%{ box-shadow:
+      0 0 10px rgba(255,80,80,0.75),
+      0 0 25px rgba(255,40,40,0.65),
+      0 0 60px rgba(255,10,10,0.5),
+      inset 0 0 20px rgba(255,0,0,0.28); }
+    50%{ box-shadow:
+      0 0 16px rgba(255,120,120,0.95),
+      0 0 38px rgba(255,60,60,0.85),
+      0 0 80px rgba(255,20,20,0.65),
+      inset 0 0 30px rgba(255,0,0,0.42); }
+  }
+
+  .hud{
+    position:fixed;left:10px;bottom:10px;color:#aaa;font:12px system-ui,Segoe UI,Roboto,sans-serif;
+    background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.08);
+    border-radius:8px;padding:8px 10px;user-select:none
+  }
+  .hud code{color:#ddd}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="block" aria-hidden="true"></div>
+<div class="hud">
+  Steady-state rain • Glowing wider block • Optimized sparks<br/>
+  <code>[</code>/<code>]</code> strings • <code>-</code>/<code>=</code> glow • <code>H</code> toggle Hi/Perf
+</div>
+
+<script>
+(() => {
+  const canvas=document.getElementById('c');
+  const ctx=canvas.getContext('2d',{alpha:false});
+  const blockEl=document.getElementById('block');
+
+  /* =================== TUNABLES =================== */
+
+  // --- String layout ---
+  let NUM_STRINGS   = 36;
+  let EDGE_PAD      = 60;
+  let STRING_JITTER = 10;
+  let STRING_FADE   = 0.06;
+
+  // --- Pulses ---
+  let SPAWN_RATE    = 1.2;         // live, adaptive value
+  let SPEED_RANGE   = [200, 360];
+  let PULSE_LEN     = [90, 220];
+  let CORE_ALPHA    = [0.75, 1.0];
+
+  // --- Glow look (for pulses) ---
+  let CORE_WIDTH    = 1.2;
+  let BLOOM_WIDTH   = 10;
+  let MID_WIDTH     = 22;
+  let BLOOM_BLUR    = 28;
+  let MID_BLUR      = 14;
+
+  // --- Sparks ---
+  let SPARK_COUNT   = [10, 22];
+  let SPARK_SPEED_X = [140, 320];
+  let SPARK_SPEED_Y = [160, 260];
+  let SPARK_GRAVITY = 360;
+  let SPARK_LIFE    = [1.0, 2.0];
+  let SPARK_DRAG    = 0.996;
+  let SPARKINESS    = 1.0;         // live, adaptive value
+
+  // Spark size + trail
+  let SPARK_SIZE_BASE        = 1.8;
+  let SPARK_SIZE_BOUNCE_MULT = 2.0;
+  let SPARK_SIZE_MAX         = 5.5;
+  let SPARK_TRAIL_SECS       = 0.065;
+
+  // --- Steady-state controls (NEW) ---
+  // Targets (your “intended vibe”)
+  const BASE_SPAWN_RATE  = 1.2;
+  const BASE_SPARKINESS  = 1.0;
+  // Allowed adaptive range (to protect FPS but not get “stuck low”)
+  const MIN_SPAWN_RATE   = 0.9, MAX_SPAWN_RATE = 1.6;
+  const MIN_SPARKINESS   = 0.8, MAX_SPARKINESS = 1.6;
+  // Gentle pull back to baseline (per second)
+  const HOMEOSTASIS_RATE = 0.40;  // 0.0..1.0 (higher = faster return)
+  // Minimum on-screen activity; if below, auto-reseed
+  let   MIN_ACTIVE_PULSES = () => Math.max(10, Math.floor(NUM_STRINGS*0.35));
+  const MIN_ACTIVE_SPARKS = 80;
+  // How often we check + drizzle reseed (seconds)
+  const RESEED_INTERVAL_S = 3.0;
+  // How many drizzle pulses we add if it’s too calm
+  const RESEED_PULSES     = 12;
+
+  // --- Quality/performance ---
+  let HIGH_QUALITY = false; // toggle with H
+  let DPR_CAP_HI   = 1.5;
+  let DPR_CAP_LO   = 1.1;
+
+  // --- Global tone ---
+  const RED_OUTER=[255,24,24], WHITE_HOT=[255,255,255];
+
+  /* =================== STATE =================== */
+  let DPR=1,W=0,H=0;
+  let strings=[],pulses=[],sparks=[];
+  let blockRect={left:0,right:0,top:0,bottom:0};
+  let sparkSprite=null;
+
+  // time tracking for reseed
+  let lastReseedCheck = performance.now();
+
+  /* =================== SETUP =================== */
+  function fit(){
+    const cap=HIGH_QUALITY?DPR_CAP_HI:DPR_CAP_LO;
+    DPR=Math.min(cap,Math.max(1,window.devicePixelRatio||1));
+    W=Math.floor(innerWidth*DPR);H=Math.floor(innerHeight*DPR);
+    canvas.width=W;canvas.height=H;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    updateBlockRect();
+    buildStrings();
+    buildSparkSprite();
+  }
+
+  function updateBlockRect(){
+    const r=blockEl.getBoundingClientRect();
+    blockRect={left:r.left,right:r.right,top:r.top,bottom:r.bottom};
+  }
+
+  function buildStrings(){
+    strings=[];
+    const usableW=innerWidth-EDGE_PAD*2;
+    for(let i=0;i<NUM_STRINGS;i++){
+      const t=(i+0.5)/NUM_STRINGS;
+      const baseX=EDGE_PAD+t*usableW;
+      const jitter=(Math.random()*2-1)*STRING_JITTER;
+      strings.push({x:baseX+jitter});
+    }
+  }
+
+  function buildSparkSprite(){
+    const S=128,cv=document.createElement('canvas');cv.width=cv.height=S;
+    const c=cv.getContext('2d');
+    const g=c.createRadialGradient(S/2,S/2,1,S/2,S/2,S/2);
+    g.addColorStop(0,'rgba(255,255,255,1)');
+    g.addColorStop(0.2,'rgba(255,180,180,0.9)');
+    g.addColorStop(0.5,'rgba(255,70,70,0.55)');
+    g.addColorStop(1,'rgba(255,0,0,0)');
+    c.fillStyle=g;c.beginPath();c.arc(S/2,S/2,S/2,0,Math.PI*2);c.fill();
+    sparkSprite=cv;
+  }
+
+  /* =================== HELPERS =================== */
+  const rand=(a,b)=>a+Math.random()*(b-a);
+
+  function spawnPulseForString(sx){
+    pulses.push({ x:sx, y:-rand(40,140), len:rand(...PULSE_LEN),
+      speed:rand(...SPEED_RANGE), alpha:rand(...CORE_ALPHA), sparked:false });
+  }
+
+  function drizzleReseed(n){
+    // sprinkle pulses on random strings near top
+    for(let i=0;i<n;i++){
+      const s = strings[Math.floor(Math.random()*strings.length)];
+      if(!s) break;
+      pulses.push({ x:s.x, y:-rand(10,60), len:rand(...PULSE_LEN),
+        speed:rand(...SPEED_RANGE), alpha:rand(...CORE_ALPHA), sparked:false });
+    }
+  }
+
+  function seedPulses(){
+    pulses.length=0;
+    for(const s of strings){
+      if(Math.random()<0.6){ // a bit fuller start
+        pulses.push({ x:s.x, y:rand(0,innerHeight*0.8), len:rand(...PULSE_LEN),
+          speed:rand(...SPEED_RANGE), alpha:rand(...CORE_ALPHA), sparked:false });
+      }
+    }
+  }
+
+  /* =================== DRAWING =================== */
+  function drawStringBase(x){
+    if(STRING_FADE<=0)return;
+    ctx.globalCompositeOperation='source-over';
+    ctx.strokeStyle=`rgba(255,0,0,${STRING_FADE*0.22})`;
+    ctx.lineWidth=1;
+    ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,innerHeight);ctx.stroke();
+  }
+
+  function strokeSegment(x,y1,y2,col,width,blur,alpha){
+    ctx.globalCompositeOperation='screen';ctx.lineCap='round';
+    ctx.shadowColor=`rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.shadowBlur=blur;ctx.strokeStyle=`rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(x,y1);ctx.lineTo(x,y2);ctx.stroke();
+  }
+
+  function drawPulse(p){
+    const y2=p.y,y1=p.y-p.len;if(y2<=y1)return;
+    strokeSegment(p.x,y1,y2,[255,40,40],MID_WIDTH,MID_BLUR,0.22*p.alpha);
+    strokeSegment(p.x,y1,y2,[255,24,24],BLOOM_WIDTH,BLOOM_BLUR,0.16*p.alpha);
+    ctx.globalCompositeOperation='screen';ctx.lineCap='round';
+    ctx.shadowColor=`rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.85*p.alpha})`;
+    ctx.shadowBlur=6;ctx.strokeStyle=`rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.85*p.alpha})`;
+    ctx.lineWidth=CORE_WIDTH;ctx.beginPath();ctx.moveTo(p.x,y1);ctx.lineTo(p.x,y2);ctx.stroke();
+  }
+
+  function spawnSparks(x,y,a){
+    const n=Math.floor(rand(...SPARK_COUNT)*SPARKINESS);
+    for(let i=0;i<n;i++){
+      const dir=Math.random()<0.5?-1:1;
+      sparks.push({
+        x,y,
+        vx:dir*rand(...SPARK_SPEED_X),
+        vy:-rand(...SPARK_SPEED_Y),
+        life:rand(...SPARK_LIFE),
+        alpha:a*rand(0.75,1),
+        size:SPARK_SIZE_BASE
+      });
+    }
+  }
+
+  function drawSpark(s){
+    if(!sparkSprite)return;
+    const k=s.size||1, sp=Math.hypot(s.vx,s.vy);
+    const len=Math.max(10,sp*SPARK_TRAIL_SECS*k), thick=4*k, ang=Math.atan2(s.vy,s.vx);
+    ctx.save();ctx.globalCompositeOperation='screen';ctx.translate(s.x,s.y);ctx.rotate(ang);
+    ctx.globalAlpha=0.4*s.alpha; ctx.drawImage(sparkSprite,-len*0.6,-thick*1.2,len*1.2,thick*2.4);
+    ctx.globalAlpha=0.85*s.alpha;ctx.drawImage(sparkSprite,-len*0.5,-thick*0.55,len*1.0,thick*1.1);
+    ctx.restore();
+  }
+
+  /* =================== LOOP =================== */
+  let last=performance.now(),ema=16.7;
+  function tick(now){
+    const dt=Math.min(0.05,(now-last)/1000); last=now;
+
+    // ---- Adaptive throttle (protect FPS) ----
+    ema = ema*0.9 + (dt*1000)*0.1;
+    if(ema>20){ // slow → trim a bit
+      SPAWN_RATE   = Math.max(MIN_SPAWN_RATE, SPAWN_RATE*0.985);
+      SPARKINESS   = Math.max(MIN_SPARKINESS, SPARKINESS*0.985);
+    } else if(ema<15){ // fast → gently allow a bit more, within caps
+      SPAWN_RATE   = Math.min(MAX_SPAWN_RATE, SPAWN_RATE*1.005);
+      SPARKINESS   = Math.min(MAX_SPARKINESS, SPARKINESS*1.005);
+    }
+
+    // ---- Homeostasis (drift back to your targets) ----
+    const homeo = HOMEOSTASIS_RATE * dt; // fraction this frame
+    SPAWN_RATE += (BASE_SPAWN_RATE - SPAWN_RATE) * homeo;
+    SPARKINESS += (BASE_SPARKINESS - SPARKINESS) * homeo;
+
+    // ---- Drizzle reseed if too calm (every RESEED_INTERVAL_S) ----
+    if(now - lastReseedCheck > RESEED_INTERVAL_S*1000){
+      lastReseedCheck = now;
+      const minPulse = MIN_ACTIVE_PULSES();
+      if(pulses.length < minPulse){
+        drizzleReseed(Math.min(RESEED_PULSES, minPulse - pulses.length + 4));
+      }
+      if(sparks.length < MIN_ACTIVE_SPARKS && strings.length){
+        // kick a few sparks near top of block for visual continuity
+        const x = blockRect.left + Math.random()*(blockRect.right - blockRect.left);
+        spawnSparks(x, blockRect.top, 0.9);
+      }
+    }
+
+    // ---- Spawn along strings ----
+    for (const s of strings) {
+      if (Math.random() < SPAWN_RATE * dt) spawnPulseForString(s.x);
+    }
+
+    // ---- Pulses update + impacts ----
+    for (let i=pulses.length-1;i>=0;i--){
+      const p=pulses[i];
+      p.y += p.speed * dt;
+      const x=p.x, y1=p.y-p.len, y2=p.y;
+      if(!p.sparked && x>=blockRect.left && x<=blockRect.right && y2>=blockRect.top && y1<=blockRect.top){
+        p.sparked=true; spawnSparks(x, blockRect.top, p.alpha);
+        pulses.splice(i,1); continue;
+      }
+      if(p.y - p.len > innerHeight + 80){ pulses.splice(i,1); continue; }
+    }
+
+    // ---- Sparks update ----
+    for (let i=sparks.length-1;i>=0;i--){
+      const s=sparks[i];
+      s.life -= dt; if(s.life<=0){ sparks.splice(i,1); continue; }
+      s.vy += SPARK_GRAVITY * dt;
+      s.vx *= Math.pow(SPARK_DRAG, dt*60);
+      s.x  += s.vx * dt; s.y += s.vy * dt;
+
+      if(s.y>=blockRect.top && s.y<=blockRect.bottom &&
+         s.x>=blockRect.left && s.x<=blockRect.right && s.vy>0){
+        s.vy*=-0.45; s.y=blockRect.top-0.1;
+        s.size = Math.min(SPARK_SIZE_MAX, (s.size||1)*SPARK_SIZE_BOUNCE_MULT);
+        s.alpha= Math.min(1, s.alpha*1.06);
+      }
+      if(s.y>innerHeight+200 || s.x<-200 || s.x>innerWidth+200){ sparks.splice(i,1); }
+    }
+
+    // ---- Render ----
+    ctx.globalCompositeOperation='source-over';
+    ctx.fillStyle='#000'; ctx.fillRect(0,0,innerWidth,innerHeight);
+    for (const s of strings) drawStringBase(s.x);
+    for (const p of pulses)  drawPulse(p);
+    ctx.globalCompositeOperation='screen';
+    for (const s of sparks)  drawSpark(s);
+
+    requestAnimationFrame(tick);
+  }
+
+  /* =================== CONTROLS =================== */
+  window.addEventListener('keydown',e=>{
+    if(e.key.toLowerCase()==='h'){HIGH_QUALITY=!HIGH_QUALITY;fit();}
+    if(e.key==='['){ NUM_STRINGS=Math.max(6,NUM_STRINGS-4); buildStrings(); }
+    if(e.key===']'){ NUM_STRINGS=Math.min(120,NUM_STRINGS+4); buildStrings(); }
+    if(e.key==='-'){ BLOOM_BLUR=Math.max(6,BLOOM_BLUR-2); MID_BLUR=Math.max(4,MID_BLUR-2); MID_WIDTH=Math.max(12,MID_WIDTH-2); BLOOM_WIDTH=Math.max(8,BLOOM_WIDTH-2); }
+    if(e.key==='='){ BLOOM_BLUR=Math.min(44,BLOOM_BLUR+2); MID_BLUR=Math.min(28,MID_BLUR+2); MID_WIDTH=Math.min(40,MID_WIDTH+2); BLOOM_WIDTH=Math.min(26,BLOOM_WIDTH+2); }
+  });
+
+  /* =================== BOOT =================== */
+  addEventListener('resize',()=>{fit();updateBlockRect();});
+  fit();
+  requestAnimationFrame(updateBlockRect);
+  seedPulses();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

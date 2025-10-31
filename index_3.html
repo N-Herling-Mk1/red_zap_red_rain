@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vertical Strings — Red Light Flow</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .hud{
+    position:fixed;left:10px;bottom:10px;color:#aaa;font:12px system-ui,Segoe UI,Roboto,sans-serif;
+    background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:8px 10px;
+    user-select:none
+  }
+  .hud code{color:#ddd}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud">Strings + red drips • <code>[</code>/<code>]</code> strings • <code>-</code>/<code>=</code> glow • <code>,</code>/<code>.</code> speed • <code>P</code> pulses</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  /* =================== Tunables =================== */
+  let NUM_STRINGS   = 36;          // how many vertical strings
+  let EDGE_PAD      = 60;          // padding from left/right edges (px)
+  let STRING_JITTER = 10;          // random horizontal wobble (px)
+  let STRING_FADE   = 0.06;        // faint base visibility of strings (0..1)
+
+  // pulses (light globs flowing down)
+  let SPAWN_RATE    = 1.2;         // avg pulses per string per second
+  let SPEED_RANGE   = [180, 360];  // px/sec downward
+  let PULSE_LEN     = [80, 220];   // visible length of the light segment (px)
+  let CORE_ALPHA    = [0.7, 1.0];  // brightness range of core
+
+  // glow look
+  let CORE_WIDTH    = 1.2;         // thin core
+  let BLOOM_WIDTH   = 10;          // outer halo thickness
+  let MID_WIDTH     = 22;          // mid halo thickness
+  let BLOOM_BLUR    = 36;          // blur for outer halo
+  let MID_BLUR      = 18;          // blur for mid halo
+
+  // global tone
+  const RED_OUTER   = [255, 24, 24];
+  const RED_MID     = [255, 64, 64];
+  const WHITE_HOT   = [255, 255, 255];
+
+  /* =================== State =================== */
+  let DPR=1, W=0, H=0;
+  let strings = [];   // [{x}]
+  let pulses  = [];   // [{x, y, len, speed, alpha}]
+
+  function fit() {
+    DPR = Math.max(1, devicePixelRatio || 1);
+    W = Math.floor(innerWidth * DPR);
+    H = Math.floor(innerHeight * DPR);
+    canvas.width = W; canvas.height = H;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    buildStrings();
+  }
+
+  function buildStrings() {
+    strings = [];
+    const usableW = innerWidth - EDGE_PAD*2;
+    for (let i=0;i<NUM_STRINGS;i++){
+      const t = (i+0.5)/NUM_STRINGS;                 // 0..1 center sampling
+      const baseX = EDGE_PAD + t*usableW;            // evenly spaced
+      const jitter = (Math.random()*2-1)*STRING_JITTER;
+      strings.push({ x: baseX + jitter });
+    }
+  }
+
+  function rand(a,b){ return a + Math.random()*(b-a); }
+  function pick(arr){ return arr[(Math.random()*arr.length)|0]; }
+
+  function spawnPulseForString(sx){
+    pulses.push({
+      x: sx,
+      y: -rand(40, 140),                 // start slightly above screen
+      len: rand(...PULSE_LEN),
+      speed: rand(...SPEED_RANGE),
+      alpha: rand(...CORE_ALPHA)
+    });
+  }
+
+  // Pre-seed a few pulses so it's alive immediately
+  function seedPulses() {
+    pulses.length = 0;
+    for (const s of strings) {
+      if (Math.random()<0.5) {
+        pulses.push({
+          x: s.x,
+          y: rand(0, innerHeight),
+          len: rand(...PULSE_LEN),
+          speed: rand(...SPEED_RANGE),
+          alpha: rand(...CORE_ALPHA)
+        });
+      }
+    }
+  }
+
+  /* =================== Drawing =================== */
+  function drawStringBase(x){
+    if (STRING_FADE<=0) return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = `rgba(255,0,0,${STRING_FADE*0.25})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, innerHeight); ctx.stroke();
+  }
+
+  function strokeSegment(x, y1, y2, col, width, blur, alpha){
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.shadowBlur  = blur;
+    ctx.strokeStyle = `rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x, y1);
+    ctx.lineTo(x, y2);
+    ctx.stroke();
+  }
+
+  function drawPulse(p){
+    // segment endpoints
+    const y2 = p.y;
+    const y1 = p.y - p.len;
+
+    // OUTER red halo (dull, wide)
+    strokeSegment(p.x, y1, y2, RED_OUTER, MID_WIDTH, BLOOM_BLUR, 0.18 * p.alpha);
+
+    // MID red halo (brighter, tighter)
+    strokeSegment(p.x, y1, y2, RED_MID, BLOOM_WIDTH, MID_BLUR, 0.28 * p.alpha);
+
+    // CORE white hot center
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*p.alpha})`;
+    ctx.shadowBlur  = 8;
+    ctx.strokeStyle = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*p.alpha})`;
+    ctx.lineWidth = CORE_WIDTH;
+    ctx.beginPath(); ctx.moveTo(p.x, y1); ctx.lineTo(p.x, y2); ctx.stroke();
+
+    // thin red fringe to keep red edges on top of white
+    ctx.shadowBlur = 4;
+    ctx.strokeStyle = `rgba(${RED_MID[0]},${RED_MID[1]},${RED_MID[2]},${0.45*p.alpha})`;
+    ctx.lineWidth = CORE_WIDTH*1.35;
+    ctx.beginPath(); ctx.moveTo(p.x, y1); ctx.lineTo(p.x, y2); ctx.stroke();
+  }
+
+  /* =================== Loop =================== */
+  let last = performance.now();
+  function tick(now){
+    const dt = Math.min(0.05, (now - last)/1000); last = now;
+
+    // spawn pulses along strings
+    for (const s of strings) {
+      if (Math.random() < SPAWN_RATE * dt) spawnPulseForString(s.x);
+    }
+
+    // update pulses
+    for (let i=pulses.length-1;i>=0;i--){
+      const p = pulses[i];
+      p.y += p.speed * dt;
+      if (p.y - p.len > innerHeight + 50) pulses.splice(i,1);
+    }
+
+    // clear to pure black (no accumulation)
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // faint string guides
+    for (const s of strings) drawStringBase(s.x);
+
+    // draw pulses with glow
+    for (const p of pulses) drawPulse(p);
+
+    requestAnimationFrame(tick);
+  }
+
+  /* =================== Controls =================== */
+  window.addEventListener('keydown', (e)=>{
+    if (e.key === '['){ NUM_STRINGS = Math.max(6, NUM_STRINGS-4); buildStrings(); }
+    if (e.key === ']'){ NUM_STRINGS = Math.min(120, NUM_STRINGS+4); buildStrings(); }
+    if (e.key === '-'){ BLOOM_BLUR=Math.max(8,BLOOM_BLUR-2); MID_BLUR=Math.max(6,MID_BLUR-2); MID_WIDTH=Math.max(12,MID_WIDTH-2); BLOOM_WIDTH=Math.max(8,BLOOM_WIDTH-2); }
+    if (e.key === '='){ BLOOM_BLUR=Math.min(60,BLOOM_BLUR+2); MID_BLUR=Math.min(40,MID_BLUR+2); MID_WIDTH=Math.min(40,MID_WIDTH+2); BLOOM_WIDTH=Math.min(26,BLOOM_WIDTH+2); }
+    if (e.key === ','){ SPEED_RANGE=[Math.max(60,SPEED_RANGE[0]-20), Math.max(80,SPEED_RANGE[1]-30)]; }
+    if (e.key === '.'){ SPEED_RANGE=[SPEED_RANGE[0]+20, SPEED_RANGE[1]+30]; }
+    if (e.key.toLowerCase()==='p'){ SPAWN_RATE = Math.max(0.2, Math.min(4.0, SPAWN_RATE + (e.shiftKey? -0.2 : 0.2))); }
+  });
+
+  /* =================== Boot =================== */
+  addEventListener('resize', fit);
+  fit();
+  seedPulses();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

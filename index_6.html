@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vertical Strings • BIG Sparks</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #block{
+    position:fixed;left:50%;top:50%;
+    width:20vmin;height:20vmin;
+    transform:translate(-50%,-50%);
+    background: rgba(0,0,0,0.2);
+    border:1px solid rgba(255,255,255,0.08);
+    box-shadow: inset 0 0 20px rgba(0,0,0,0.6), 0 0 0 1px rgba(0,0,0,0.7);
+    pointer-events:none;
+  }
+  .hud{
+    position:fixed;left:10px;bottom:10px;color:#aaa;font:12px system-ui,Segoe UI,Roboto,sans-serif;
+    background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:8px 10px;user-select:none
+  }
+  .hud code{color:#ddd}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="block" aria-hidden="true"></div>
+<div class="hud">
+  BIGGER + LONGER sparks enabled<br/>
+  <code>[</code>/<code>]</code> strings • <code>-</code>/<code>=</code> glow • <code>,</code>/<code>.</code> speed • <code>P</code> pulses • <code>S</code> sparkiness
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const blockEl = document.getElementById('block');
+
+  /* =================== Tunables =================== */
+  let NUM_STRINGS   = 36;
+  let EDGE_PAD      = 60;
+  let STRING_JITTER = 10;
+  let STRING_FADE   = 0.06;
+
+  // pulses
+  let SPAWN_RATE    = 1.3;
+  let SPEED_RANGE   = [200, 380];
+  let PULSE_LEN     = [90, 220];
+  let CORE_ALPHA    = [0.75, 1.0];
+
+  // glow look
+  let CORE_WIDTH    = 1.2;
+  let BLOOM_WIDTH   = 12;   // slightly larger
+  let MID_WIDTH     = 26;   // slightly larger
+  let BLOOM_BLUR    = 44;   // slightly larger
+  let MID_BLUR      = 22;   // slightly larger
+
+  // sparks (BIGGER + LONGER)
+  let SPARK_COUNT   = [14, 30];      // more particles
+  let SPARK_SPEED_X = [140, 320];    // a touch faster sideways
+  let SPARK_SPEED_Y = [160, 260];    // a touch faster upward
+  let SPARK_GRAVITY = 380;           // less gravity → they hang longer
+  let SPARK_LIFE    = [0.9, 1.8];    // live much longer
+  let SPARK_DRAG    = 0.995;         // retain speed (less drag per sec)
+  let SPARKINESS    = 1.0;
+
+  // spark size controls (BIGGER)
+  let SPARK_SIZE_BASE       = 1.6;   // bigger by default
+  let SPARK_SIZE_BOUNCE_MULT= 2.0;   // grow more on bounce
+  let SPARK_SIZE_MAX        = 5.0;   // allow big booms
+
+  // global tone
+  const RED_OUTER   = [255, 24, 24];
+  const RED_MID     = [255, 64, 64];
+  const WHITE_HOT   = [255, 255, 255];
+
+  /* =================== State =================== */
+  let DPR=1, W=0, H=0;
+  let strings = [];   // [{x}]
+  let pulses  = [];   // [{x,y,len,speed,alpha,sparked}]
+  let sparks  = [];   // [{x,y,vx,vy,life,alpha,size}]
+
+  let blockRect = { left:0, right:0, top:0, bottom:0 };
+
+  function fit() {
+    DPR = Math.max(1, devicePixelRatio || 1);
+    W = Math.floor(innerWidth * DPR);
+    H = Math.floor(innerHeight * DPR);
+    canvas.width = W; canvas.height = H;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    updateBlockRect();
+    buildStrings();
+  }
+
+  function updateBlockRect(){
+    const r = blockEl.getBoundingClientRect();
+    blockRect = { left:r.left, right:r.right, top:r.top, bottom:r.bottom };
+  }
+
+  function buildStrings() {
+    strings = [];
+    const usableW = innerWidth - EDGE_PAD*2;
+    for (let i=0;i<NUM_STRINGS;i++){
+      const t = (i+0.5)/NUM_STRINGS;
+      const baseX = EDGE_PAD + t*usableW;
+      const jitter = (Math.random()*2-1)*STRING_JITTER;
+      strings.push({ x: baseX + jitter });
+    }
+  }
+
+  function rand(a,b){ return a + Math.random()*(b-a); }
+
+  function spawnPulseForString(sx){
+    pulses.push({
+      x: sx,
+      y: -rand(40, 140),
+      len: rand(...PULSE_LEN),
+      speed: rand(...SPEED_RANGE),
+      alpha: rand(...CORE_ALPHA),
+      sparked: false
+    });
+  }
+
+  function seedPulses() {
+    pulses.length = 0;
+    for (const s of strings) {
+      if (Math.random()<0.5) {
+        pulses.push({
+          x: s.x,
+          y: rand(0, innerHeight),
+          len: rand(...PULSE_LEN),
+          speed: rand(...SPEED_RANGE),
+          alpha: rand(...CORE_ALPHA),
+          sparked: false
+        });
+      }
+    }
+  }
+
+  /* =================== Drawing helpers =================== */
+  function drawStringBase(x){
+    if (STRING_FADE<=0) return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = `rgba(255,0,0,${STRING_FADE*0.25})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, innerHeight); ctx.stroke();
+  }
+
+  function strokeSegment(x, y1, y2, col, width, blur, alpha){
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.shadowBlur  = blur;
+    ctx.strokeStyle = `rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.lineWidth   = width;
+    ctx.beginPath();
+    ctx.moveTo(x, y1);
+    ctx.lineTo(x, y2);
+    ctx.stroke();
+  }
+
+  function drawPulse(p){
+    const y2 = p.y;
+    const y1 = p.y - p.len;
+    if (y2 <= y1) return;
+
+    strokeSegment(p.x, y1, y2, RED_OUTER, MID_WIDTH, BLOOM_BLUR, 0.18 * p.alpha);
+    strokeSegment(p.x, y1, y2, RED_MID,   BLOOM_WIDTH, MID_BLUR,  0.28 * p.alpha);
+
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*p.alpha})`;
+    ctx.shadowBlur  = 8;
+    ctx.strokeStyle = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*p.alpha})`;
+    ctx.lineWidth   = CORE_WIDTH;
+    ctx.beginPath(); ctx.moveTo(p.x, y1); ctx.lineTo(p.x, y2); ctx.stroke();
+
+    ctx.shadowBlur  = 4;
+    ctx.strokeStyle = `rgba(${RED_MID[0]},${RED_MID[1]},${RED_MID[2]},${0.45*p.alpha})`;
+    ctx.lineWidth   = CORE_WIDTH*1.5;
+    ctx.beginPath(); ctx.moveTo(p.x, y1); ctx.lineTo(p.x, y2); ctx.stroke();
+  }
+
+  function spawnSparks(x, y, alpha){
+    const count = Math.floor(rand(...SPARK_COUNT) * SPARKINESS);
+    for (let i=0;i<count;i++){
+      const dir = Math.random()<0.5 ? -1 : 1;
+      const vx = dir * rand(...SPARK_SPEED_X);
+      const vy = -rand(...SPARK_SPEED_Y);
+      sparks.push({
+        x, y, vx, vy,
+        life: rand(...SPARK_LIFE),
+        alpha: alpha * rand(0.75, 1.0),
+        size: SPARK_SIZE_BASE
+      });
+    }
+  }
+
+  function drawSpark(s){
+    // longer visible trail
+    const trail = 0.06; // seconds of motion shown
+    const dx = -s.vx * trail;
+    const dy = -s.vy * trail;
+
+    const k = s.size || 1;
+
+    // big outer haze
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${RED_OUTER[0]},${RED_OUTER[1]},${RED_OUTER[2]},${0.28*s.alpha})`;
+    ctx.shadowBlur  = 18 * k;
+    ctx.strokeStyle = `rgba(${RED_OUTER[0]},${RED_OUTER[1]},${RED_OUTER[2]},${0.22*s.alpha})`;
+    ctx.lineWidth   = 7.5 * k;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x+dx, s.y+dy); ctx.stroke();
+
+    // mid red
+    ctx.shadowBlur  = 10 * k;
+    ctx.strokeStyle = `rgba(${RED_MID[0]},${RED_MID[1]},${RED_MID[2]},${0.4*s.alpha})`;
+    ctx.lineWidth   = 4.2 * k;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x+dx, s.y+dy); ctx.stroke();
+
+    // white hot core trail
+    ctx.shadowBlur  = 5 * k;
+    ctx.strokeStyle = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.95*s.alpha})`;
+    ctx.lineWidth   = 1.5 * k;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x+dx, s.y+dy); ctx.stroke();
+
+    // bright head bloom (makes the spark visually larger)
+    ctx.shadowBlur  = 22 * k;
+    ctx.fillStyle   = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.18*s.alpha})`;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 2.2 * k, 0, Math.PI*2); ctx.fill();
+
+    ctx.shadowBlur  = 12 * k;
+    ctx.fillStyle   = `rgba(${RED_MID[0]},${RED_MID[1]},${RED_MID[2]},${0.28*s.alpha})`;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 4.0 * k, 0, Math.PI*2); ctx.fill();
+  }
+
+  /* =================== Loop =================== */
+  let last = performance.now();
+  function tick(now){
+    const dt = Math.min(0.05, (now - last)/1000); last = now;
+
+    // spawn pulses
+    for (const s of strings) {
+      if (Math.random() < SPAWN_RATE * dt) spawnPulseForString(s.x);
+    }
+
+    // update pulses & collisions
+    for (let i=pulses.length-1;i>=0;i--){
+      const p = pulses[i];
+      p.y += p.speed * dt;
+
+      const x = p.x;
+      const y1 = p.y - p.len;
+      const y2 = p.y;
+      const hitsX = (x >= blockRect.left && x <= blockRect.right);
+      const crossesTop = (y2 >= blockRect.top && y1 <= blockRect.top);
+
+      if (!p.sparked && hitsX && crossesTop) {
+        p.sparked = true;
+        spawnSparks(x, blockRect.top, p.alpha);
+        pulses.splice(i,1);
+        continue;
+      }
+      if (p.y - p.len > innerHeight + 80) { pulses.splice(i,1); continue; }
+    }
+
+    // update sparks
+    for (let i=sparks.length-1;i>=0;i--){
+      const s = sparks[i];
+      s.life -= dt;
+      if (s.life <= 0) { sparks.splice(i,1); continue; }
+
+      s.vy += SPARK_GRAVITY * dt;
+      s.vx *= Math.pow(SPARK_DRAG, dt*60);
+      s.x  += s.vx * dt;
+      s.y  += s.vy * dt;
+
+      // bounce on block, keep more energy and grow big
+      if (s.y >= blockRect.top && s.y <= blockRect.bottom &&
+          s.x >= blockRect.left && s.x <= blockRect.right) {
+        if (s.vy > 0) {
+          s.vy *= -0.45;                 // higher bounce (less loss)
+          s.y = blockRect.top - 0.1;
+          s.size = Math.min(SPARK_SIZE_MAX, (s.size || 1) * SPARK_SIZE_BOUNCE_MULT);
+          // slight brightness bump feels nice:
+          s.alpha = Math.min(1, s.alpha * 1.08);
+        }
+      }
+
+      // cull late (wider bounds so long-livers can travel)
+      if (s.y > innerHeight + 200 || s.x < -200 || s.x > innerWidth + 200) {
+        sparks.splice(i,1);
+      }
+    }
+
+    // clear
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // guides, pulses, sparks
+    for (const s of strings) drawStringBase(s.x);
+    for (const p of pulses) drawPulse(p);
+    for (const s of sparks) drawSpark(s);
+
+    requestAnimationFrame(tick);
+  }
+
+  /* =================== Controls =================== */
+  window.addEventListener('keydown', (e)=>{
+    if (e.key === '['){ NUM_STRINGS = Math.max(6, NUM_STRINGS-4); buildStrings(); }
+    if (e.key === ']'){ NUM_STRINGS = Math.min(120, NUM_STRINGS+4); buildStrings(); }
+    if (e.key === '-'){ BLOOM_BLUR=Math.max(8,BLOOM_BLUR-2); MID_BLUR=Math.max(6,MID_BLUR-2); MID_WIDTH=Math.max(12,MID_WIDTH-2); BLOOM_WIDTH=Math.max(8,BLOOM_WIDTH-2); }
+    if (e.key === '='){ BLOOM_BLUR=Math.min(80,BLOOM_BLUR+2); MID_BLUR=Math.min(50,MID_BLUR+2); MID_WIDTH=Math.min(46,MID_WIDTH+2); BLOOM_WIDTH=Math.min(34,BLOOM_WIDTH+2); }
+    if (e.key === ','){ SPEED_RANGE=[Math.max(60,SPEED_RANGE[0]-20), Math.max(80,SPEED_RANGE[1]-30)]; }
+    if (e.key === '.'){ SPEED_RANGE=[SPEED_RANGE[0]+20, SPEED_RANGE[1]+30]; }
+    if (e.key.toLowerCase()==='p'){ SPAWN_RATE = Math.max(0.2, Math.min(4.0, SPAWN_RATE + (e.shiftKey? -0.2 : 0.2))); }
+    if (e.key.toLowerCase()==='s'){ SPARKINESS = Math.max(0.2, Math.min(3.0, SPARKINESS + (e.shiftKey? -0.2 : 0.2))); }
+  });
+
+  /* =================== Boot =================== */
+  addEventListener('resize', () => { fit(); updateBlockRect(); });
+  fit();
+  requestAnimationFrame(updateBlockRect);
+  seedPulses();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

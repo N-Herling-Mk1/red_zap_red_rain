@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vertical Strings • Red Drips with Center Block Sparks</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  /* Centered square: 20% of page (vmin keeps it square) */
+  #block{
+    position:fixed;left:50%;top:50%;
+    width:20vmin;height:20vmin;
+    transform:translate(-50%,-50%);
+    /* mostly transparent so you can see effects, but visibly “there” */
+    background: rgba(0,0,0,0.2);
+    border:1px solid rgba(255,255,255,0.08);
+    box-shadow:
+      inset 0 0 20px rgba(0,0,0,0.6),
+      0 0 0 1px rgba(0,0,0,0.7);
+    pointer-events:none; /* don’t block keys/mouse */
+  }
+  .hud{
+    position:fixed;left:10px;bottom:10px;color:#aaa;font:12px system-ui,Segoe UI,Roboto,sans-serif;
+    background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:8px 10px;
+    user-select:none
+  }
+  .hud code{color:#ddd}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="block" aria-hidden="true"></div>
+<div class="hud">
+  Strings + red drips → collide with center block and spark<br/>
+  <code>[</code>/<code>]</code> strings • <code>-</code>/<code>=</code> glow • <code>,</code>/<code>.</code> speed • <code>P</code> pulses • <code>S</code> sparkiness
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const blockEl = document.getElementById('block');
+
+  /* =================== Tunables =================== */
+  let NUM_STRINGS   = 36;          // number of vertical strings
+  let EDGE_PAD      = 60;          // padding from left/right edges (px)
+  let STRING_JITTER = 10;          // random horizontal wobble (px)
+  let STRING_FADE   = 0.06;        // faint base visibility of strings (0..1)
+
+  // pulses (light segments flowing down)
+  let SPAWN_RATE    = 1.3;         // avg pulses per string per second
+  let SPEED_RANGE   = [200, 380];  // px/sec downward
+  let PULSE_LEN     = [90, 220];   // visible length of the light segment (px)
+  let CORE_ALPHA    = [0.75, 1.0]; // brightness of core
+
+  // glow look
+  let CORE_WIDTH    = 1.2;         // thin core
+  let BLOOM_WIDTH   = 10;          // outer halo thickness
+  let MID_WIDTH     = 22;          // mid halo thickness
+  let BLOOM_BLUR    = 36;          // blur for outer halo
+  let MID_BLUR      = 18;          // blur for mid halo
+
+  // sparks
+  let SPARK_COUNT   = [10, 24];    // particles per impact
+  let SPARK_SPEED_X = [120, 280];  // initial |vx| (px/s)
+  let SPARK_SPEED_Y = [140, 240];  // initial upward vy (px/s)
+  let SPARK_GRAVITY = 500;         // px/s^2 downward
+  let SPARK_LIFE    = [0.35, 0.9]; // seconds
+  let SPARK_DRAG    = 0.98;        // multiply vx each frame
+  let SPARKINESS    = 1.0;         // global multiplier for spark count
+
+  // global tone
+  const RED_OUTER   = [255, 24, 24];
+  const RED_MID     = [255, 64, 64];
+  const WHITE_HOT   = [255, 255, 255];
+
+  /* =================== State =================== */
+  let DPR=1, W=0, H=0;
+  let strings = [];   // [{x}]
+  let pulses  = [];   // [{x, y, len, speed, alpha, sparked:boolean}]
+  let sparks  = [];   // [{x,y,vx,vy,life,alpha}]
+
+  // block bounds in CSS px (updated on resize)
+  let blockRect = { left:0, right:0, top:0, bottom:0 };
+
+  function fit() {
+    DPR = Math.max(1, devicePixelRatio || 1);
+    W = Math.floor(innerWidth * DPR);
+    H = Math.floor(innerHeight * DPR);
+    canvas.width = W; canvas.height = H;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    updateBlockRect();
+    buildStrings();
+  }
+
+  function updateBlockRect(){
+    const r = blockEl.getBoundingClientRect();
+    blockRect = { left:r.left, right:r.right, top:r.top, bottom:r.bottom };
+  }
+
+  function buildStrings() {
+    strings = [];
+    const usableW = innerWidth - EDGE_PAD*2;
+    for (let i=0;i<NUM_STRINGS;i++){
+      const t = (i+0.5)/NUM_STRINGS;                 // 0..1 center sampling
+      const baseX = EDGE_PAD + t*usableW;            // evenly spaced
+      const jitter = (Math.random()*2-1)*STRING_JITTER;
+      strings.push({ x: baseX + jitter });
+    }
+  }
+
+  function rand(a,b){ return a + Math.random()*(b-a); }
+
+  function spawnPulseForString(sx){
+    pulses.push({
+      x: sx,
+      y: -rand(40, 140),                 // start slightly above screen
+      len: rand(...PULSE_LEN),
+      speed: rand(...SPEED_RANGE),
+      alpha: rand(...CORE_ALPHA),
+      sparked: false
+    });
+  }
+
+  // Pre-seed a few pulses so it's alive immediately
+  function seedPulses() {
+    pulses.length = 0;
+    for (const s of strings) {
+      if (Math.random()<0.5) {
+        pulses.push({
+          x: s.x,
+          y: rand(0, innerHeight),
+          len: rand(...PULSE_LEN),
+          speed: rand(...SPEED_RANGE),
+          alpha: rand(...CORE_ALPHA),
+          sparked: false
+        });
+      }
+    }
+  }
+
+  /* =================== Drawing helpers =================== */
+  function drawStringBase(x){
+    if (STRING_FADE<=0) return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = `rgba(255,0,0,${STRING_FADE*0.25})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, innerHeight); ctx.stroke();
+  }
+
+  function strokeSegment(x, y1, y2, col, width, blur, alpha){
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.shadowBlur  = blur;
+    ctx.strokeStyle = `rgba(${col[0]},${col[1]},${col[2]},${alpha})`;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x, y1);
+    ctx.lineTo(x, y2);
+    ctx.stroke();
+  }
+
+  function drawPulse(p, clipY = null){
+    // segment endpoints
+    const y2 = p.y;
+    const y1 = p.y - p.len;
+    const toY2 = clipY==null ? y2 : Math.min(y2, clipY); // clip at impact if provided
+
+    if (toY2 <= y1) return;
+
+    // OUTER red halo (dull, wide)
+    strokeSegment(p.x, y1, toY2, RED_OUTER, MID_WIDTH, BLOOM_BLUR, 0.18 * p.alpha);
+
+    // MID red halo (brighter, tighter)
+    strokeSegment(p.x, y1, toY2, RED_MID, BLOOM_WIDTH, MID_BLUR, 0.28 * p.alpha);
+
+    // CORE white hot center
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*p.alpha})`;
+    ctx.shadowBlur  = 8;
+    ctx.strokeStyle = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*p.alpha})`;
+    ctx.lineWidth = CORE_WIDTH;
+    ctx.beginPath(); ctx.moveTo(p.x, y1); ctx.lineTo(p.x, toY2); ctx.stroke();
+
+    // thin red fringe to keep red edges on top of white
+    ctx.shadowBlur = 4;
+    ctx.strokeStyle = `rgba(${RED_MID[0]},${RED_MID[1]},${RED_MID[2]},${0.45*p.alpha})`;
+    ctx.lineWidth = CORE_WIDTH*1.35;
+    ctx.beginPath(); ctx.moveTo(p.x, y1); ctx.lineTo(p.x, toY2); ctx.stroke();
+  }
+
+  function spawnSparks(x, y, alpha){
+    const count = Math.floor(rand(...SPARK_COUNT) * SPARKINESS);
+    for (let i=0;i<count;i++){
+      // random left/right bounce, mostly outward + upward
+      const dir = Math.random()<0.5 ? -1 : 1;
+      const vx = dir * rand(...SPARK_SPEED_X);
+      const vy = -rand(...SPARK_SPEED_Y); // upward
+      sparks.push({
+        x, y, vx, vy,
+        life: rand(...SPARK_LIFE),
+        alpha: alpha * rand(0.7, 1.0)
+      });
+    }
+  }
+
+  function drawSpark(s){
+    // short streak in motion direction for a “hot shard” look
+    const trail = 0.03; // seconds of motion length to show
+    const dx = -s.vx * trail;
+    const dy = -s.vy * trail;
+
+    // outer red haze
+    ctx.globalCompositeOperation = 'screen';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = `rgba(${RED_OUTER[0]},${RED_OUTER[1]},${RED_OUTER[2]},${0.25*s.alpha})`;
+    ctx.shadowBlur  = 14;
+    ctx.strokeStyle = `rgba(${RED_OUTER[0]},${RED_OUTER[1]},${RED_OUTER[2]},${0.2*s.alpha})`;
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x+dx, s.y+dy); ctx.stroke();
+
+    // mid red
+    ctx.shadowBlur  = 8;
+    ctx.strokeStyle = `rgba(${RED_MID[0]},${RED_MID[1]},${RED_MID[2]},${0.35*s.alpha})`;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x+dx, s.y+dy); ctx.stroke();
+
+    // white hot core
+    ctx.shadowBlur  = 4;
+    ctx.strokeStyle = `rgba(${WHITE_HOT[0]},${WHITE_HOT[1]},${WHITE_HOT[2]},${0.9*s.alpha})`;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x+dx, s.y+dy); ctx.stroke();
+  }
+
+  /* =================== Loop =================== */
+  let last = performance.now();
+  function tick(now){
+    const dt = Math.min(0.05, (now - last)/1000); last = now;
+
+    // spawn pulses along strings
+    for (const s of strings) {
+      if (Math.random() < SPAWN_RATE * dt) spawnPulseForString(s.x);
+    }
+
+    // update pulses & handle collisions
+    for (let i=pulses.length-1;i>=0;i--){
+      const p = pulses[i];
+      p.y += p.speed * dt;
+      const y1 = p.y - p.len;
+      const y2 = p.y;
+
+      // if pulse crosses the top edge of the block at this x → spark
+      const x = p.x;
+      const hitsX = (x >= blockRect.left && x <= blockRect.right);
+      const crossesTop = (y2 >= blockRect.top && y1 <= blockRect.top);
+
+      if (!p.sparked && hitsX && crossesTop) {
+        // draw clipped up to impact for this frame
+        // (optional: comment this out if you want no light entering the block at all)
+        // We'll draw after the clear so it's visible this frame:
+        p.sparked = true;
+        spawnSparks(x, blockRect.top, p.alpha);
+        // remove the pulse (absorbed by the block)
+        pulses.splice(i,1);
+        continue;
+      }
+
+      // cull far below screen
+      if (p.y - p.len > innerHeight + 50) { pulses.splice(i,1); continue; }
+    }
+
+    // update sparks
+    for (let i=sparks.length-1;i>=0;i--){
+      const s = sparks[i];
+      s.life -= dt;
+      if (s.life <= 0) { sparks.splice(i,1); continue; }
+      s.vy += SPARK_GRAVITY * dt;
+      s.vx *= Math.pow(SPARK_DRAG, dt*60);
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      // optional: bounce off block top again
+      if (s.y >= blockRect.top && s.y <= blockRect.bottom && s.x >= blockRect.left && s.x <= blockRect.right) {
+        // simple inelastic bounce off the top face
+        if (s.vy > 0) s.vy *= -0.35;
+        s.y = blockRect.top - 0.1;
+      }
+      // kill if far outside view
+      if (s.y > innerHeight + 100 || s.x < -100 || s.x > innerWidth + 100) {
+        sparks.splice(i,1);
+      }
+    }
+
+    // clear to pure black (no accumulation)
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // faint string guides
+    for (const s of strings) drawStringBase(s.x);
+
+    // draw pulses (no collisions left to process; straight draw)
+    for (const p of pulses) drawPulse(p);
+
+    // draw sparks last (on top)
+    for (const s of sparks) drawSpark(s);
+
+    requestAnimationFrame(tick);
+  }
+
+  /* =================== Controls =================== */
+  window.addEventListener('keydown', (e)=>{
+    if (e.key === '['){ NUM_STRINGS = Math.max(6, NUM_STRINGS-4); buildStrings(); }
+    if (e.key === ']'){ NUM_STRINGS = Math.min(120, NUM_STRINGS+4); buildStrings(); }
+    if (e.key === '-'){ BLOOM_BLUR=Math.max(8,BLOOM_BLUR-2); MID_BLUR=Math.max(6,MID_BLUR-2); MID_WIDTH=Math.max(12,MID_WIDTH-2); BLOOM_WIDTH=Math.max(8,BLOOM_WIDTH-2); }
+    if (e.key === '='){ BLOOM_BLUR=Math.min(60,BLOOM_BLUR+2); MID_BLUR=Math.min(40,MID_BLUR+2); MID_WIDTH=Math.min(40,MID_WIDTH+2); BLOOM_WIDTH=Math.min(26,BLOOM_WIDTH+2); }
+    if (e.key === ','){ SPEED_RANGE=[Math.max(60,SPEED_RANGE[0]-20), Math.max(80,SPEED_RANGE[1]-30)]; }
+    if (e.key === '.'){ SPEED_RANGE=[SPEED_RANGE[0]+20, SPEED_RANGE[1]+30]; }
+    if (e.key.toLowerCase()==='p'){ SPAWN_RATE = Math.max(0.2, Math.min(4.0, SPAWN_RATE + (e.shiftKey? -0.2 : 0.2))); }
+    if (e.key.toLowerCase()==='s'){ SPARKINESS = Math.max(0.2, Math.min(3.0, SPARKINESS + (e.shiftKey? -0.2 : 0.2))); }
+  });
+
+  /* =================== Boot =================== */
+  addEventListener('resize', () => { fit(); updateBlockRect(); });
+  fit();
+  // one more rect update after layout settles
+  requestAnimationFrame(updateBlockRect);
+  // seed and go
+  seedPulses();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
